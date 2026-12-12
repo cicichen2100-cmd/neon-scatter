@@ -10,6 +10,7 @@ import os
 import random
 import re
 import sys
+import tempfile
 import unicodedata
 from colorsys import rgb_to_hsv
 from pathlib import Path
@@ -67,13 +68,6 @@ def parse_character(value):
         ):
             return character
     raise ValueError("character 需要一个汉字，可带一个中文句号。")
-
-
-def number(job, key, default, lower, upper):
-    value = job.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not lower <= value <= upper:
-        raise ValueError(f"{key} 需要是 {lower:g} 至 {upper:g} 之间的数字。")
-    return value
 
 
 def read_photo(path):
@@ -195,25 +189,21 @@ def pixels(image):
 
 
 def photo_boxes(job, width, height):
-    """Read normalized rectangles after EXIF correction. No box can resize the type."""
+    """Use each valid placement hint independently, after EXIF correction."""
     groups = {}
     for key in ("faces", "avoid", "subjects"):
-        # Standard model output contains input + character. Extra rectangles
-        # refine placement but are not part of deciding which glyph to draw.
-        # A prepared job still needs its explicit face review to be completed.
-        required = key == "faces" and "sha256" in job
-        raw = job.get(key, None if required else [])
-        if not isinstance(raw, list):
-            raise ValueError(f"{key} 必须是框列表。先逐图检查人脸，确认无人脸时填写 faces: []。")
         groups[key] = []
+        raw = job.get(key)
+        if not isinstance(raw, list):
+            continue
         for rect in raw:
             if not isinstance(rect, list) or len(rect) != 4 or not all(
                 type(v) in (int, float) and 0 <= v <= 1 for v in rect
             ):
-                raise ValueError(f"{key} 需要 [左, 上, 右, 下]，各项均为 0 到 1 的数。")
+                continue
             left, top, right, bottom = rect
             if left >= right or top >= bottom:
-                raise ValueError(f"{key} 框坐标顺序有误或面积为零。")
+                continue
             groups[key].append((math.floor(left * width), math.floor(top * height),
                                 math.ceil(right * width), math.ceil(bottom * height)))
     return groups["faces"], groups["avoid"], groups["subjects"]
@@ -327,15 +317,11 @@ def hue_gap(a, b):
 
 
 def choose_color(rgb, mask, position, requested, preferred, previous, rng):
-    if not isinstance(requested, str):
-        raise ValueError("color 需要是 auto、色名或 #RRGGBB。")
-    if requested.lower() != "auto":
-        color = PALETTE.get(requested.lower(), requested)
-        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
-            raise ValueError(f"无法识别颜色 {requested!r}。可用色名或 #RRGGBB。")
-        return color.upper()
-    if preferred is not None and (not isinstance(preferred, str) or preferred not in PALETTE):
-        raise ValueError(f"prefer 需要是以下色名之一：{', '.join(PALETTE)}。")
+    if isinstance(requested, str):
+        color = PALETTE.get(requested.strip().lower(), requested.strip())
+        if re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
+            return color.upper()
+    preferred = PALETTE.get(preferred.strip().lower()) if isinstance(preferred, str) else None
 
     x, y = position
     size = (min(mask.width, 36), min(mask.height, 36))
@@ -369,7 +355,7 @@ def choose_color(rgb, mask, position, requested, preferred, previous, rng):
     for c in pool:
         distance = min((hue_gap(c, old) for old in previous[-4:]), default=0.2)
         weight = min(1.6, scores[c] / 3) * (0.2 + min(1, distance * 9))
-        weights.append(weight * (1.4 if c == PALETTE.get(preferred) else 1))
+        weights.append(weight * (1.4 if c == preferred else 1))
     return rng.choices(pool, weights=weights)[0]
 
 
@@ -410,11 +396,7 @@ def prepare_jobs(manifest, photos):
 
 
 def check_selection(jobs, photos):
-    """Check the whole selection before writing any results, including reused filenames."""
-    if not photos:
-        if any(isinstance(job, dict) and "sha256" in job for job in jobs):
-            raise ValueError("请用 --photos 按顺序传入本次实际选中的全部原图。")
-        return  # The visual model normally writes a fresh input/character list.
+    """Only the legacy --photos command supplies an independent selection to verify."""
     if len(jobs) != len(photos):
         raise ValueError("本次照片数量与清单不符。请重新准备清单并逐图识别。")
     for index, (job, path) in enumerate(zip(jobs, photos), 1):
@@ -423,14 +405,16 @@ def check_selection(jobs, photos):
             raise ValueError(f"第 {index} 项的照片、次序或内容已变。请重新准备清单并逐图识别。")
 
 
-def render(job, manifest_dir, output_dir, index, fonts, centers, colors, rng):
+def render(job, manifest_dir, output_dir, index, fonts, centers, colors, rng, *, numbered=False):
     if not isinstance(job, dict):
         raise ValueError("每一项需要是一个包含 input 和 character 的对象。")
     path = job.get("input")
     if not isinstance(path, str) or not path.strip():
         raise ValueError("input 需要是待处理图片的路径。")
     character = parse_character(job.get("character"))
-    strength = number(job, "strength", 1.0, 0, 1.35)
+    strength = job.get("strength")
+    if type(strength) not in (int, float) or not 0 <= strength <= 1.35:
+        strength = 1.0
     rgb, alpha = read_photo(manifest_dir / Path(path).expanduser())
     faces, avoid, subjects = photo_boxes(job, *rgb.size)
     # Legacy per-image size fields no longer change the batch's typography.
@@ -453,7 +437,7 @@ def render(job, manifest_dir, output_dir, index, fonts, centers, colors, rng):
 
     # Old prepared lists use numbered names. Direct runs name each result
     # with the resolved glyph, so a revised character has its own output.
-    filename = f"{index:02d}.png" if "sha256" in job else f"{index:02d}-{character}.png"
+    filename = f"{index:02d}.png" if numbered else f"{index:02d}-{character}.png"
     output = output_dir / filename
     save_png(result, output)
     centers.append(center)
@@ -485,14 +469,20 @@ def main():
             if not photos:
                 parser.error("--prepare 需要用 --photos 传入本次原图。")
             prepare_jobs(manifest, photos)
-            print(f"已准备 {len(photos)} 项，等待逐图识别并填写 character 和 faces。")
+            print(f"已准备 {len(photos)} 项，等待逐图识别并填写 character。")
             return 0
         jobs = json.loads(manifest.read_text(encoding="utf-8-sig"))
+        if isinstance(jobs, dict) and "input" in jobs:
+            jobs = [jobs]
         if not isinstance(jobs, list) or not jobs:
             raise ValueError("清单需要是至少包含一项的 JSON 数组。")
-        check_selection(jobs, photos)
+        if photos:
+            check_selection(jobs, photos)
         output_dir = args.output_dir.expanduser().absolute()
         output_dir.mkdir(parents=True, exist_ok=True)
+        # A retry may reuse a workspace. Keep each batch separate from previous PNGs.
+        if any(output_dir.glob("*.png")):
+            output_dir = Path(tempfile.mkdtemp(prefix="run-", dir=output_dir))
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
@@ -503,7 +493,7 @@ def main():
     for index, job in enumerate(jobs, start=1):
         try:
             output, color, xy, wh = render(job, manifest.parent, output_dir, index, fonts,
-                                           centers, colors, rng)
+                                           centers, colors, rng, numbered=bool(photos))
         except (OSError, ValueError, Image.DecompressionBombError) as error:
             failed += 1
             print(f"[{index:02d}] 失败：{error}", file=sys.stderr)
