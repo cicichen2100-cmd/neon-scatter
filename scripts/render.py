@@ -2,6 +2,7 @@
 """Render a fixed em and circular U+3002, minimizing overlap with marked faces."""
 
 import argparse
+import hashlib
 import io
 import json
 import math
@@ -381,6 +382,43 @@ def save_png(image, output):
         raise
 
 
+def photo_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def prepare_jobs(manifest, photos):
+    """Make a fresh, unlabelled set of tasks for the vision model."""
+    jobs = [
+        {"input": str(path), "sha256": photo_digest(path), "character": None, "faces": None}
+        for path in photos
+    ]
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with manifest.open("x", encoding="utf-8") as target:
+            json.dump(jobs, target, ensure_ascii=False, indent=2)
+            target.write("\n")
+    except FileExistsError as error:
+        raise ValueError("清单已存在。请为本次选图新建清单，不覆盖或沿用旧清单。") from error
+
+
+def check_selection(jobs, photos):
+    """Check the whole selection before writing any results, including reused filenames."""
+    if not photos:
+        if any(isinstance(job, dict) and "sha256" in job for job in jobs):
+            raise ValueError("请用 --photos 按顺序传入本次实际选中的全部原图。")
+        return  # Legacy hand-written manifests have no selection signatures.
+    if len(jobs) != len(photos):
+        raise ValueError("本次照片数量与清单不符。请重新准备清单并逐图识别。")
+    for index, (job, path) in enumerate(zip(jobs, photos), 1):
+        if (not isinstance(job, dict) or job.get("input") != str(path)
+                or job.get("sha256") != photo_digest(path)):
+            raise ValueError(f"第 {index} 项的照片、次序或内容已变。请重新准备清单并逐图识别。")
+
+
 def render(job, manifest_dir, output_dir, index, fonts, centers, colors, rng):
     if not isinstance(job, dict):
         raise ValueError("每一项需要是一个包含 input 和 character 的对象。")
@@ -409,7 +447,9 @@ def render(job, manifest_dir, output_dir, index, fonts, centers, colors, rng):
         rgb.alpha_composite(overlay, dest=position)
         result = rgb
 
-    output = output_dir / f"{index:02d}-{character}.png"
+    # Keep the model's one-off text out of exported asset names.
+    filename = f"{index:02d}.png" if "sha256" in job else f"{index:02d}-{character}.png"
+    output = output_dir / filename
     save_png(result, output)
     centers.append(center)
     colors.append(color)
@@ -419,7 +459,10 @@ def render(job, manifest_dir, output_dir, index, fonts, centers, colors, rng):
 def main():
     parser = argparse.ArgumentParser(description="批量生成「单字句号」照片。")
     parser.add_argument("manifest", type=Path, help="JSON 清单")
-    parser.add_argument("--output-dir", required=True, type=Path, help="成片目录")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--prepare", action="store_true", help="从本次原图创建空白清单，供视觉模型填字和人脸框")
+    mode.add_argument("--output-dir", type=Path, help="成片目录")
+    parser.add_argument("--photos", nargs="+", type=Path, help="按相册选择顺序传入的本次原图路径")
     parser.add_argument("--font", type=Path, help="常规字重的中文黑体文件")
     parser.add_argument("--seed", type=int, help="仅用于复现排版。默认每次随机")
     parser.add_argument("--font-index", type=int, default=0, help="自选 TTC 字体索引")
@@ -432,9 +475,17 @@ def main():
 
     try:
         manifest = args.manifest.expanduser().absolute()
+        photos = [path.expanduser().resolve(strict=True) for path in args.photos or []]
+        if args.prepare:
+            if not photos:
+                parser.error("--prepare 需要用 --photos 传入本次原图。")
+            prepare_jobs(manifest, photos)
+            print(f"已准备 {len(photos)} 项，等待逐图识别并填写 character 和 faces。")
+            return 0
         jobs = json.loads(manifest.read_text(encoding="utf-8-sig"))
         if not isinstance(jobs, list) or not jobs:
             raise ValueError("清单需要是至少包含一项的 JSON 数组。")
+        check_selection(jobs, photos)
         output_dir = args.output_dir.expanduser().absolute()
         output_dir.mkdir(parents=True, exist_ok=True)
     except (OSError, ValueError) as error:
