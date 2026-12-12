@@ -198,7 +198,11 @@ def photo_boxes(job, width, height):
     """Read normalized rectangles after EXIF correction. No box can resize the type."""
     groups = {}
     for key in ("faces", "avoid", "subjects"):
-        raw = job.get(key, None if key == "faces" else [])
+        # Standard model output contains input + character. Extra rectangles
+        # refine placement but are not part of deciding which glyph to draw.
+        # A prepared job still needs its explicit face review to be completed.
+        required = key == "faces" and "sha256" in job
+        raw = job.get(key, None if required else [])
         if not isinstance(raw, list):
             raise ValueError(f"{key} 必须是框列表。先逐图检查人脸，确认无人脸时填写 faces: []。")
         groups[key] = []
@@ -410,7 +414,7 @@ def check_selection(jobs, photos):
     if not photos:
         if any(isinstance(job, dict) and "sha256" in job for job in jobs):
             raise ValueError("请用 --photos 按顺序传入本次实际选中的全部原图。")
-        return  # Legacy hand-written manifests have no selection signatures.
+        return  # The visual model normally writes a fresh input/character list.
     if len(jobs) != len(photos):
         raise ValueError("本次照片数量与清单不符。请重新准备清单并逐图识别。")
     for index, (job, path) in enumerate(zip(jobs, photos), 1):
@@ -447,7 +451,8 @@ def render(job, manifest_dir, output_dir, index, fonts, centers, colors, rng):
         rgb.alpha_composite(overlay, dest=position)
         result = rgb
 
-    # Keep the model's one-off text out of exported asset names.
+    # Old prepared lists use numbered names. Direct runs name each result
+    # with the resolved glyph, so a revised character has its own output.
     filename = f"{index:02d}.png" if "sha256" in job else f"{index:02d}-{character}.png"
     output = output_dir / filename
     save_png(result, output)
@@ -457,12 +462,12 @@ def render(job, manifest_dir, output_dir, index, fonts, centers, colors, rng):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="批量生成「单字句号」照片。")
-    parser.add_argument("manifest", type=Path, help="JSON 清单")
+    parser = argparse.ArgumentParser(description="使用本次逐图选出的汉字在原照片上排版。")
+    parser.add_argument("manifest", type=Path, help="按原图顺序排列的 JSON 数组，每项包含 input 和 character")
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--prepare", action="store_true", help="从本次原图创建空白清单，供视觉模型填字和人脸框")
+    mode.add_argument("--prepare", action="store_true", help="兼容旧版的两步清单模式")
     mode.add_argument("--output-dir", type=Path, help="成片目录")
-    parser.add_argument("--photos", nargs="+", type=Path, help="按相册选择顺序传入的本次原图路径")
+    parser.add_argument("--photos", nargs="+", type=Path, help="仅旧版两步模式需要传入原图路径")
     parser.add_argument("--font", type=Path, help="常规字重的中文黑体文件")
     parser.add_argument("--seed", type=int, help="仅用于复现排版。默认每次随机")
     parser.add_argument("--font-index", type=int, default=0, help="自选 TTC 字体索引")
