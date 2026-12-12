@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Place one neon Han character and U+3002 in a face-safe area of each photo."""
+"""Render a fixed em and circular U+3002, minimizing overlap with marked faces."""
 
 import argparse
 import io
@@ -19,6 +19,7 @@ except ImportError:
     sys.exit("需要 Pillow。请使用已安装 Pillow 的 Python，或在当前环境安装 Pillow。")
 
 
+EM_RATIO = 0.38
 PALETTE = {
     "red": "#FF160B",
     "orange": "#FF5C00",
@@ -131,49 +132,46 @@ def glyph_mask(font, character):
     return mask.crop(bounds) if bounds else None
 
 
-def font_glyph(character, height, candidates):
-    font_size = max(192, min(2400, height * 3))
+def font_glyph(character, em, candidates):
+    # Use one square em for every character, preserving the font's natural
+    # proportions even when a character fills very little of the square.
     for path, index in candidates:
         try:
-            font = ImageFont.truetype(path, font_size, index=index)
+            font = ImageFont.truetype(path, max(384, min(2048, em * 3)), index=index)
         except OSError:
             continue
 
         style = font.getname()[1].lower()
         bold = any(weight in style for weight in ("bold", "heavy", "black", "w6"))
+        if bold:
+            font = font.font_variant(size=280)
         glyph = glyph_mask(font, character)
         missing = glyph_mask(font, chr(0x10FFFF))
-        if glyph is None:
+        if glyph is None or max(glyph.size) > font.size:
             continue
         if missing is not None and glyph.size == missing.size and glyph.tobytes() == missing.tobytes():
             continue
+        square = Image.new("L", (font.size, font.size))
+        square.paste(glyph, ((font.size - glyph.width) // 2, (font.size - glyph.height) // 2))
         if bold:
-            # The fallback font has heavier stems. Thin its ink at a fixed working resolution.
-            small = scale_glyph(glyph, glyph.width * 280 / font_size, glyph.height * 280 / font_size)
-            thinned = ImageOps.expand(small, 4).filter(ImageFilter.MinFilter(7))
+            thinned = square.filter(ImageFilter.MinFilter(7))
             if thinned.getbbox():
-                glyph = thinned.crop(thinned.getbbox())
-        return glyph
+                square = thinned
+        return square.resize((em, em), Image.Resampling.LANCZOS)
 
     raise ValueError(f"找不到支持「{character}」的字体。可用 --font 指定常规字重的中文黑体。")
 
 
-def scale_glyph(mask, width, height):
-    return mask.resize((max(1, round(width)), max(1, round(height))), Image.Resampling.LANCZOS)
-
-
-def layout_mask(character, height, candidates):
-    glyph = font_glyph(character, height, candidates)
-    # Preserve the shape of very flat characters like 一 instead of blowing up one stroke.
-    unit = height / max(glyph.height, glyph.width / 1.15)
-    glyph = scale_glyph(glyph, glyph.width * unit * 0.68, glyph.height * unit)
-    period = Image.new("L", (160, 200))
-    ImageDraw.Draw(period).ellipse((0, 0, 159, 199), outline=255, width=28)
-    period = scale_glyph(period, max(4, height * 0.19), max(5, height * 0.235))
-    gap = max(1, round(height * 0.065))
-    layout = Image.new("L", (glyph.width + gap + period.width, height))
-    layout.paste(glyph, (0, (height - glyph.height) // 2))
-    layout.paste(period, (glyph.width + gap, height - period.height))
+def layout_mask(character, em, candidates):
+    glyph = font_glyph(character, em, candidates)
+    diameter = round(em * 0.22)
+    gap = round(em * 0.055)
+    ring = Image.new("L", (256, 256))
+    ImageDraw.Draw(ring).ellipse((0, 0, 255, 255), outline=255, width=34)
+    period = ring.resize((diameter, diameter), Image.Resampling.LANCZOS)
+    layout = Image.new("L", (em + gap + diameter, em))
+    layout.paste(glyph, (0, 0))
+    layout.paste(period, (em + gap, em - diameter))
     return layout
 
 
@@ -195,14 +193,14 @@ def pixels(image):
     return image.getdata()
 
 
-def exclusion_boxes(job, width, height):
-    """Convert normalized boxes into padded, half-open pixel rectangles."""
-    boxes, subjects = [], []
-    for key, padding in (("faces", 0.045), ("avoid", 0.02), ("subjects", 0)):
+def photo_boxes(job, width, height):
+    """Read normalized rectangles after EXIF correction. No box can resize the type."""
+    groups = {}
+    for key in ("faces", "avoid", "subjects"):
         raw = job.get(key, None if key == "faces" else [])
         if not isinstance(raw, list):
             raise ValueError(f"{key} 必须是框列表。先逐图检查人脸，确认无人脸时填写 faces: []。")
-        pad = math.ceil(min(width, height) * padding)
+        groups[key] = []
         for rect in raw:
             if not isinstance(rect, list) or len(rect) != 4 or not all(
                 type(v) in (int, float) and 0 <= v <= 1 for v in rect
@@ -211,79 +209,107 @@ def exclusion_boxes(job, width, height):
             left, top, right, bottom = rect
             if left >= right or top >= bottom:
                 raise ValueError(f"{key} 框坐标顺序有误或面积为零。")
-            target = subjects if key == "subjects" else boxes
-            target.append((math.floor(left * width) - pad, math.floor(top * height) - pad,
-                           math.ceil(right * width) + pad, math.ceil(bottom * height) + pad))
-    return boxes, subjects
+            groups[key].append((math.floor(left * width), math.floor(top * height),
+                                math.ceil(right * width), math.ceil(bottom * height)))
+    return groups["faces"], groups["avoid"], groups["subjects"]
 
 
-def axis_positions(length, extent, margin, boundaries, rng):
-    """Include the edges of safe gaps so narrow usable slots cannot fall between grid points."""
+def axis_positions(length, extent, short_side, boundaries, rng):
+    """Try a regular inset, tight edges and the exact boundaries of usable gaps."""
+    margin = math.ceil(short_side * 0.01)
+    inset = math.ceil(short_side * 0.065)
     low, high = margin, length - extent - margin
-    if high < low:
-        return []
-    points = {low, high}
-    for i in range(1, 8):
-        points.add(round(low + (high - low) * (i + rng.uniform(-0.27, 0.27)) / 8))
+    points = {low, high, inset, length - extent - inset}
+    for i in range(1, 10):
+        points.add(round(low + (high - low) * (i + rng.uniform(-0.25, 0.25)) / 10))
     for start, end in boundaries:
         points.update(p for p in (start - extent, end) if low <= p <= high)
     return sorted(points)
 
 
-def overlap(rect, boxes):
-    x, y, r, b = rect
-    return any(x < right and r > left and y < bottom and b > top
-               for left, top, right, bottom in boxes)
+def covered_area(x, y, w, h, boxes):
+    return sum(max(0, min(x+w, r) - max(x, l)) * max(0, min(y+h, b) - max(y, t))
+               for l, t, r, b in boxes)
+
+
+def ink_on_boxes(x, y, mask, boxes):
+    """Count actual stroke opacity, including the ring. Blank parts cost nothing."""
+    ink = 0
+    for left, top, right, bottom in boxes:
+        l, t = max(0, left - x), max(0, top - y)
+        r, b = min(mask.width, right - x), min(mask.height, bottom - y)
+        if l < r and t < b:
+            hist = mask.crop((l, t, r, b)).histogram()
+            ink += sum(value * count for value, count in enumerate(hist))
+    return ink
+
+
+def least_overlap(points, mask, boxes):
+    if not boxes:
+        return points
+    # First try moving the entire type block clear. On crowded photos fall back
+    # to the least ink over the subject, even if no fully clear position exists.
+    clear = [(x, y) for x, y in points if not covered_area(x, y, *mask.size, boxes)]
+    if clear:
+        return clear
+    costs = [(ink_on_boxes(x, y, mask, boxes), x, y) for x, y in points]
+    minimum = min(costs)[0]
+    return [(x, y) for cost, x, y in costs if cost == minimum]
 
 
 def zone(cx, cy):
     return (min(2, int(cx * 3)), min(2, int(cy * 3)))
 
 
-def choose_placement(rgb, mask, boxes, subjects, previous, rng):
+def choose_placement(rgb, mask, faces, avoid, subjects, previous, rng):
     width, height = rgb.size
     w, h = mask.size
-    margin = math.ceil(min(rgb.size) * 0.065)
-    xs = axis_positions(width, w, margin, [(l, r) for l, _, r, _ in boxes + subjects], rng)
-    ys = axis_positions(height, h, margin, [(t, b) for _, t, _, b in boxes + subjects], rng)
-    # Score a small luminance thumbnail. Collision tests use full resolution throughout.
+    short = min(rgb.size)
+    pad = math.ceil(short * 0.045)
+    padded = [(l-pad, t-pad, r+pad, b+pad) for l, t, r, b in faces]
+    bounds = faces + padded + avoid + subjects
+    xs = axis_positions(width, w, short, [(l, r) for l, _, r, _ in bounds], rng)
+    ys = axis_positions(height, h, short, [(t, b) for _, t, _, b in bounds], rng)
+    points = [(x, y) for x in xs for y in ys]
+    points = least_overlap(points, mask, faces)
+    # For a full-frame portrait, prefer a peripheral hit over crossing the eyes or nose.
+    cores = [(l + (r-l)//5, t + (b-t)//4, r - (r-l)//5, b - (b-t)//4)
+             for l, t, r, b in faces]
+    if len(points) > 1 and faces and ink_on_boxes(*points[0], mask, faces):
+        points = least_overlap(points, mask, cores)
+    points = least_overlap(points, mask, avoid)
+
     factor = min(1, 240 / max(rgb.size))
     thumb = rgb.resize((max(1, round(width * factor)), max(1, round(height * factor))),
                        Image.Resampling.BOX).convert("L")
     last = [zone(*p) for p in previous[-7:]]
     candidates = {}
-    for x in xs:
-        for y in ys:
-            rect = (x, y, x + w, y + h)
-            if overlap(rect, boxes):
-                continue
-            cx, cy = (x + w / 2) / width, (y + h / 2) / height
-            region = zone(cx, cy)
-            if region == (1, 1):
-                continue
-            patch = thumb.crop((math.floor(x * factor), math.floor(y * factor),
-                                math.ceil((x + w) * factor), math.ceil((y + h) * factor)))
-            # Quiet backgrounds, a strong alignment, and a new part of the frame.
-            texture = ImageStat.Stat(patch).stddev[0]
-            covered = sum(max(0, min(x+w, r) - max(x, l)) * max(0, min(y+h, b) - max(y, t))
-                          for l, t, r, b in subjects) / (w * h)
-            axis_gap = min(abs(c - a) for c in (cx, cy) for a in (0.2, 0.33, 0.67, 0.8))
-            score = -texture / 22 - 5 * axis_gap + rng.uniform(0, 0.85) - 5 * min(covered, 1)
-            score -= 1.35 * last.count(region)
-            if previous:
-                score -= 3.5 * max(0, 1 - math.dist(previous[-1], (cx, cy)) / 0.48)
-            if region not in candidates or score > candidates[region][0]:
-                candidates[region] = (score, (x, y), (cx, cy))
-    if not candidates:
-        return None
-    # Keep an especially clean area available when all alternatives obscure the subject.
+    for x, y in points:
+        cx, cy = (x + w / 2) / width, (y + h / 2) / height
+        region = zone(cx, cy)
+        patch = thumb.crop((math.floor(x * factor), math.floor(y * factor),
+                            math.ceil((x + w) * factor), math.ceil((y + h) * factor)))
+        texture = ImageStat.Stat(patch).stddev[0]
+        covered = covered_area(x, y, w, h, subjects) / (w * h)
+        near_face = covered_area(x, y, w, h, padded) / (w * h)
+        edge = min(x, width-x-w, y, height-y-h) / short
+        score = -texture / 22 + rng.uniform(0, 0.85) - 5 * min(covered, 1)
+        score -= 3 * min(1, near_face * 8) + 75 * max(0, 0.065 - edge)
+        score -= 1.35 * last.count(region)
+        if previous:
+            score -= 3.5 * max(0, 1 - math.dist(previous[-1], (cx, cy)) / 0.48)
+        if region not in candidates or score > candidates[region][0]:
+            candidates[region] = (score, (x, y), (cx, cy))
+
+    if len(candidates) > 1:
+        candidates.pop((1, 1), None)
     if len(candidates) > 1 and last and last[-1] in candidates and any(
         v[0] >= candidates[last[-1]][0] - 1 for k, v in candidates.items() if k != last[-1]
     ):
         candidates.pop(last[-1], None)
     options = list(candidates.values())
     best = max(score for score, _, _ in options)
-    return rng.choices(options, weights=[math.exp((s - best) * 2) for s, _, _ in options])[0]
+    return rng.choices(options, weights=[math.exp((s - best) * 2) for s, _, _ in options])[0][1:]
 
 
 def hue_of(color):
@@ -342,13 +368,6 @@ def choose_color(rgb, mask, position, requested, preferred, previous, rng):
     return rng.choices(pool, weights=weights)[0]
 
 
-def default_size(width, height):
-    aspect = width / height
-    if aspect < 1:
-        return 0.35 + 0.01 * max(0, (aspect - 0.75) / 0.25)
-    return 0.36 + 0.02 * min(1, (aspect - 1) * 3)
-
-
 def save_png(image, output):
     try:
         target = output.open("xb")
@@ -371,29 +390,14 @@ def render(job, manifest_dir, output_dir, index, fonts, centers, colors, rng):
     character = parse_character(job.get("character"))
     strength = number(job, "strength", 1.0, 0, 1.35)
     rgb, alpha = read_photo(manifest_dir / Path(path).expanduser())
-    boxes, subjects = exclusion_boxes(job, *rgb.size)
-    size = number(job, "size", default_size(*rgb.size), 0.06, 0.50)
+    faces, avoid, subjects = photo_boxes(job, *rgb.size)
+    # Legacy per-image size fields no longer change the batch's typography.
+    em = round(min(rgb.size) * EM_RATIO)
+    if em < 16:
+        raise ValueError("照片太小，中文句号无法清晰显示。")
+    mask = layout_mask(character, em, fonts)
     rgb = grade_photo(rgb, strength)
-
-    best = None
-    for scale in (1.0, 0.96, 0.92, 0.86, 0.78, 0.70, 0.61, 0.52, 0.45):
-        height = round(min(rgb.size) * size * scale)
-        if height < 16:
-            if best is None:
-                raise ValueError("照片或指定字号太小，中文句号无法清晰显示。")
-            break
-        candidate = layout_mask(character, height, fonts)
-        placement = choose_placement(rgb, candidate, boxes, subjects, centers, rng)
-        if placement:
-            score, xy, uv = placement
-            score -= 18 * (1 - scale)
-            if best is None or score > best[0]:
-                best = (score, candidate, xy, uv)
-            if score > -1.7 or scale <= 0.92:
-                break
-    if best is None:
-        raise ValueError("没有足够的安全留白，已跳过。请检查保护框或换一张留白更多的照片。")
-    _, mask, position, center = best
+    position, center = choose_placement(rgb, mask, faces, avoid, subjects, centers, rng)
     color = choose_color(rgb, mask, position, job.get("color", "auto"), job.get("prefer"), colors, rng)
     if alpha is None:
         rgb.paste(color, position, mask)
